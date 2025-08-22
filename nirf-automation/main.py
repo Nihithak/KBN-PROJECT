@@ -101,27 +101,74 @@ class NIRFCalculator:
         
         return scraped_data
     
-    def advanced_scraping(self, url: str, college_name: str) -> Dict:
-        """Advanced scraping with multiple strategies"""
-        data = {}
-        
+    def advanced_scraping(self, url: str, college_name: str, use_defaults: bool = True) -> Dict:
+        """Advanced scraping with multiple strategies and robust validation.
+
+        use_defaults: when True, fill missing fields with intelligent defaults (CLI flow).
+                      when False, return only what was extracted from the website (dashboard auto-fill).
+        """
+        import requests
+        from urllib.parse import urlparse, urlunparse
+
+        def normalize(u: str) -> str:
+            parsed = urlparse(u)
+            scheme = parsed.scheme or "https"
+            netloc = parsed.netloc or parsed.path
+            path = parsed.path if parsed.netloc else ""
+            return urlunparse((scheme, netloc, path, "", "", ""))
+
+        url = normalize(url)
+        data: Dict = {}
+
+        # Quick reachability check with headers
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122 Safari/537.36'
+        }
+        try:
+            resp = requests.get(url, headers=headers, timeout=12, allow_redirects=True)
+            resp.raise_for_status()
+        except Exception:
+            # If home is not reachable, try http fallback
+            try:
+                parsed = urlparse(url)
+                if parsed.scheme == 'https':
+                    http_url = urlunparse(('http', parsed.netloc, parsed.path, '', '', ''))
+                    resp = requests.get(http_url, headers=headers, timeout=12, allow_redirects=True)
+                    resp.raise_for_status()
+                    url = http_url
+                else:
+                    raise
+            except Exception:
+                # Give back empty data; caller will apply defaults
+                return self.apply_intelligent_defaults({}, college_name) if use_defaults else {}
+
         # Strategy 1: Main page scraping
         main_data = self.scrape_main_page(url)
         data.update(main_data)
-        
+
         # Strategy 2: Common subpages
         subpages = self.get_common_subpages(url)
         for subpage in subpages:
             subpage_data = self.scrape_subpage(subpage)
             data.update(subpage_data)
-        
+
         # Strategy 3: Search for specific data patterns
         search_data = self.search_specific_data(url, college_name)
         data.update(search_data)
-        
-        # Strategy 4: Use default values for missing data (intelligent defaults)
-        data = self.apply_intelligent_defaults(data, college_name)
-        
+
+        # Strategy 4: Extract logo/image if missing
+        if not data.get('image_url'):
+            try:
+                img = self.extract_logo(url)
+                if img:
+                    data['image_url'] = img
+            except Exception:
+                pass
+
+        # Strategy 5: Intelligent defaults for any gaps (optional)
+        if use_defaults:
+            data = self.apply_intelligent_defaults(data, college_name)
+
         return data
     
     def scrape_main_page(self, url: str) -> Dict:
@@ -142,50 +189,55 @@ class NIRFCalculator:
             
             data = {}
             
+            # Helper: numeric extraction with commas
+            def first_int(patterns, text):
+                for pattern in patterns:
+                    matches = re.findall(pattern, text, re.IGNORECASE)
+                    if matches:
+                        try:
+                            return int(re.sub(r"[^0-9]", "", matches[0]))
+                        except Exception:
+                            continue
+                return None
+
             # Extract faculty information
             faculty_patterns = [
-                r'(\d+)\s*faculty',
-                r'(\d+)\s*professors?',
-                r'(\d+)\s*teachers?',
-                r'(\d+)\s*staff',
-                r'(\d+)\s*academic\s*staff',
-                r'(\d+)\s*teaching\s*staff'
+                r'([0-9,]+)\s*faculty',
+                r'([0-9,]+)\s*professors?',
+                r'([0-9,]+)\s*teachers?',
+                r'([0-9,]+)\s*staff',
+                r'([0-9,]+)\s*academic\s*staff',
+                r'([0-9,]+)\s*teaching\s*staff'
             ]
             
-            for pattern in faculty_patterns:
-                matches = re.findall(pattern, soup.get_text(), re.IGNORECASE)
-                if matches:
-                    data["faculty_count"] = int(matches[0])
-                    break
+            val = first_int(faculty_patterns, soup.get_text())
+            if val is not None:
+                data["faculty_count"] = val
             
             # Extract student information
             student_patterns = [
-                r'(\d+)\s*students?',
-                r'(\d+)\s*enrolled',
-                r'(\d+)\s*admissions?',
-                r'(\d+)\s*undergraduate',
-                r'(\d+)\s*postgraduate'
+                r'([0-9,]+)\s*students?',
+                r'([0-9,]+)\s*enrolled',
+                r'([0-9,]+)\s*admissions?',
+                r'([0-9,]+)\s*undergraduate',
+                r'([0-9,]+)\s*postgraduate'
             ]
             
-            for pattern in student_patterns:
-                matches = re.findall(pattern, soup.get_text(), re.IGNORECASE)
-                if matches:
-                    data["student_count"] = int(matches[0])
-                    break
+            val = first_int(student_patterns, soup.get_text())
+            if val is not None:
+                data["student_count"] = val
             
             # Extract PhD information
             phd_patterns = [
-                r'(\d+)\s*phd',
-                r'(\d+)\s*doctorate',
-                r'(\d+)\s*ph\.d',
-                r'(\d+)\s*doctoral'
+                r'([0-9,]+)\s*phd',
+                r'([0-9,]+)\s*doctorate',
+                r'([0-9,]+)\s*ph\.d',
+                r'([0-9,]+)\s*doctoral'
             ]
             
-            for pattern in phd_patterns:
-                matches = re.findall(pattern, soup.get_text(), re.IGNORECASE)
-                if matches:
-                    data["phd_count"] = int(matches[0])
-                    break
+            val = first_int(phd_patterns, soup.get_text())
+            if val is not None:
+                data["phd_count"] = val
             
             # Extract research information
             research_patterns = [
@@ -203,10 +255,10 @@ class NIRFCalculator:
             
             # Extract placement information
             placement_patterns = [
-                r'(\d+)%\s*placement',
-                r'(\d+)%\s*placed',
-                r'(\d+)%\s*employed',
-                r'placement\s*rate\s*(\d+)%'
+                r'([0-9]{1,3})%\s*placement',
+                r'([0-9]{1,3})%\s*placed',
+                r'([0-9]{1,3})%\s*employed',
+                r'placement\s*rate\s*([0-9]{1,3})%'
             ]
             
             for pattern in placement_patterns:
@@ -217,10 +269,10 @@ class NIRFCalculator:
             
             # Extract salary information
             salary_patterns = [
-                r'(\d+\.?\d*)\s*lpa',
-                r'(\d+\.?\d*)\s*lakhs?',
-                r'(\d+\.?\d*)\s*crore',
-                r'(\d+\.?\d*)\s*rupees?'
+                r'([0-9]+\.?[0-9]*)\s*lpa',
+                r'([0-9]+\.?[0-9]*)\s*lakhs?',
+                r'([0-9]+\.?[0-9]*)\s*crore',
+                r'([0-9]+\.?[0-9]*)\s*rupees?'
             ]
             
             for pattern in salary_patterns:
@@ -236,10 +288,11 @@ class NIRFCalculator:
             return {}
     
     def get_common_subpages(self, base_url: str) -> List[str]:
-        """Get common subpage URLs that might contain detailed information"""
-        subpages = []
-        
-        # Common subpage patterns
+        """Get common subpage URLs that might contain detailed information.
+
+        Uses GET with small timeout and checks content-type for HTML.
+        """
+        subpages: List[str] = []
         common_paths = [
             '/about', '/about-us', '/about-college',
             '/academics', '/academic', '/departments',
@@ -250,17 +303,20 @@ class NIRFCalculator:
             '/statistics', '/facts', '/quick-facts',
             '/nirf', '/ranking', '/rankings'
         ]
-        
+
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122 Safari/537.36'
+        }
         for path in common_paths:
             try:
                 full_url = urllib.parse.urljoin(base_url, path)
-                response = requests.head(full_url, timeout=5)
-                if response.status_code == 200:
+                response = requests.get(full_url, headers=headers, timeout=6, allow_redirects=True)
+                ctype = response.headers.get('content-type', '').lower()
+                if response.status_code < 400 and ('text/html' in ctype or 'application/xhtml' in ctype):
                     subpages.append(full_url)
-            except:
+            except Exception:
                 continue
-        
-        return subpages[:5]  # Limit to 5 subpages
+        return subpages[:8]
     
     def scrape_subpage(self, url: str) -> Dict:
         """Scrape specific subpage for additional data"""
@@ -273,7 +329,7 @@ class NIRFCalculator:
             response.raise_for_status()
             soup = BeautifulSoup(response.content, 'html.parser')
             
-            data = {}
+            data: Dict = {}
             
             # Look for specific data in subpages
             text_content = soup.get_text().lower()
@@ -312,10 +368,36 @@ class NIRFCalculator:
                 if sc_matches:
                     data["sc_percentage"] = int(sc_matches[0])
             
+            # Try to find a likely hero/logo image for later use
+            if not data.get('image_url'):
+                logo = soup.find('img', attrs={'alt': re.compile(r"logo|crest|emblem", re.I)}) or soup.find('img', class_=re.compile(r"logo", re.I))
+                if logo and logo.get('src'):
+                    data['image_url'] = urllib.parse.urljoin(url, logo['src'])
+
             return data
             
         except Exception as e:
             return {}
+
+    def extract_logo(self, url: str) -> str | None:
+        """Extract a plausible logo URL from homepage."""
+        import requests
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122 Safari/537.36'
+        }
+        try:
+            resp = requests.get(url, headers=headers, timeout=10)
+            resp.raise_for_status()
+            soup = BeautifulSoup(resp.content, 'html.parser')
+            logo = soup.find('link', rel=re.compile(r"icon|shortcut icon", re.I))
+            if logo and logo.get('href'):
+                return urllib.parse.urljoin(url, logo['href'])
+            img = soup.find('img', attrs={'alt': re.compile(r"logo|crest|emblem", re.I)}) or soup.find('img', class_=re.compile(r"logo", re.I))
+            if img and img.get('src'):
+                return urllib.parse.urljoin(url, img['src'])
+        except Exception:
+            return None
+        return None
     
     def search_specific_data(self, url: str, college_name: str) -> Dict:
         """Search for specific data patterns across the website"""
